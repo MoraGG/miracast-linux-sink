@@ -1,0 +1,32 @@
+[Unit]
+Description=Miracast Sink (MT7612U, 5G P2P, PIN popup)
+Documentation=https://github.com/MoraGG/miracast-linux-sink
+After=network.target NetworkManager.service
+Wants=network.target
+
+[Service]
+Type=simple
+# 服务执行体（前台阻塞，systemd 守护它）
+# 注意：把 /path/to 替换为本仓库的实际绝对路径
+ExecStart=/path/to/miracast-linux-sink/miracast-service.sh
+# 崩溃/退出自动重启
+Restart=always
+RestartSec=5
+# 超时保护：启动超过 60s 判定失败
+TimeoutStartSec=60
+# 停止时给足清理时间
+TimeoutStopSec=15
+# 以 root 运行（需要 nmcli/ip/wpa_cli/设备访问权限）
+User=root
+Group=root
+# 允许访问硬件/网络
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN
+# 环境（按需修改 DISPLAY 和 XAUTHORITY，见 README）
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=/run/user/1000/gdm/Xauthority
+# 标准输出进 journal
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,552 @@
+diff --git a/src/ctl/ctl-wifi.c b/src/ctl/ctl-wifi.c
+index 2e06e72..d04cefc 100644
+--- a/src/ctl/ctl-wifi.c
++++ b/src/ctl/ctl-wifi.c
+@@ -822,8 +822,15 @@ static int ctl_wifi_parse_peer(struct ctl_wifi *w,
+ 	int r;
+ 
+ 	l = ctl_wifi_find_link_by_peer(w, label);
+-	if (!l)
++	if (!l) {
++		/* Link object not parsed yet (peer may precede it in
++		 * GetManagedObjects). Consume the payload anyway so the
++		 * iterator stays in sync. */
++		r = sd_bus_message_skip(m, "a{sa{sv}}");
++		if (r < 0)
++			return cli_log_parser(r);
+ 		return 0;
++	}
+ 
+ 	r = ctl_peer_new(&p, l, label);
+ 	if (r < 0)
+@@ -940,6 +947,41 @@ static int ctl_wifi_object_fn(sd_bus_message *m,
+ 	return ctl_wifi_parse_object(w, m, added);
+ }
+ 
++int ctl_peer_refresh(struct ctl_peer *p)
++{
++	_sd_bus_error_free_ sd_bus_error err = SD_BUS_ERROR_NULL;
++	_sd_bus_message_unref_ sd_bus_message *reply = NULL;
++	_shl_free_ char *node = NULL;
++	int r;
++
++	/*
++	 * wifid emits PropertiesChanged with the property names in the
++	 * "invalidated" list (no values). Re-read the peer properties so
++	 * the sink learns the remote address once the source joins the
++	 * P2P group — otherwise ctl_sink_connect() never gets a target.
++	 */
++	r = sd_bus_path_encode("/org/freedesktop/miracle/wifi/peer",
++			       p->label,
++			       &node);
++	if (r < 0)
++		return cli_ERR(r);
++
++	r = sd_bus_call_method(p->l->w->bus,
++			       "org.freedesktop.miracle.wifi",
++			       node,
++			       "org.freedesktop.DBus.Properties",
++			       "GetAll",
++			       &err,
++			       &reply,
++			       "s",
++			       "org.freedesktop.miracle.wifi.Peer");
++	if (r < 0)
++		return r;
++
++	/* GetAll returns a{sv} directly; parse it. */
++	return ctl_peer_parse_properties(p, reply);
++}
++
+ static int ctl_wifi_properties_fn(sd_bus_message *m,
+ 				  void *data,
+ 				  sd_bus_error *err)
+@@ -997,7 +1039,8 @@ static int ctl_wifi_properties_fn(sd_bus_message *m,
+ 		if (strcmp(t, "org.freedesktop.miracle.wifi.Peer"))
+ 			return 0;
+ 
+-		return ctl_peer_parse_properties(p, m);
++		/* PropertiesChanged carries no values here; re-read them. */
++		return ctl_peer_refresh(p);
+ 	}
+ 
+ 	return 0;
+diff --git a/src/ctl/ctl.h b/src/ctl/ctl.h
+index 9ffe5b5..1683f1c 100644
+--- a/src/ctl/ctl.h
++++ b/src/ctl/ctl.h
+@@ -69,6 +69,7 @@ struct ctl_peer {
+ 
+ #define peer_from_dlist(_p) shl_dlist_entry((_p), struct ctl_peer, list);
+ 
++int ctl_peer_refresh(struct ctl_peer *p);
+ int ctl_peer_connect(struct ctl_peer *p, const char *prov, const char *pin);
+ int ctl_peer_disconnect(struct ctl_peer *p);
+ 
+diff --git a/src/ctl/sinkctl.c b/src/ctl/sinkctl.c
+index 29af4b0..332fe31 100644
+--- a/src/ctl/sinkctl.c
++++ b/src/ctl/sinkctl.c
+@@ -417,19 +417,39 @@ static int sink_timeout_fn(sd_event_source *s, uint64_t usec, void *data)
+ 
+ 	stop_timeout(&sink_timeout);
+ 
+-	if (running_peer &&
+-	    running_peer->connected &&
+-	    ctl_sink_is_closed(sink)) {
+-		r = ctl_sink_connect(sink, running_peer->remote_address);
+-		if (r < 0) {
+-			if (sink_timeout_time++ >= 3)
+-				cli_vERR(r);
+-			else
+-				schedule_timeout(&sink_timeout,
+-						 sink_timeout_time * 1000ULL * 1000ULL,
+-						 sink_timeout_fn,
+-						 NULL);
+-		}
++	if (!running_peer || !running_peer->connected) {
++		/* wait for the peer to report connected */
++		if (sink_timeout_time++ < 60)
++			schedule_timeout(&sink_timeout, 1000ULL * 1000ULL,
++					 sink_timeout_fn, NULL);
++		return 0;
++	}
++
++	if (!ctl_sink_is_closed(sink))
++		return 0;
++
++	/* re-read properties in case PropertiesChanged raced us */
++	if (shl_isempty(running_peer->remote_address))
++		ctl_peer_refresh(running_peer);
++
++	if (shl_isempty(running_peer->remote_address)) {
++		if (sink_timeout_time++ < 60)
++			schedule_timeout(&sink_timeout, 1000ULL * 1000ULL,
++					 sink_timeout_fn, NULL);
++		else
++			cli_notice("SINK no remote address after 60s");
++		return 0;
++	}
++
++	r = ctl_sink_connect(sink, running_peer->remote_address);
++	if (r < 0) {
++		if (sink_timeout_time++ >= 3)
++			cli_vERR(r);
++		else
++			schedule_timeout(&sink_timeout,
++					 sink_timeout_time * 1000ULL * 1000ULL,
++					 sink_timeout_fn,
++					 NULL);
+ 	}
+ 
+ 	return 0;
+diff --git a/src/wifi/wifid-supplicant.c b/src/wifi/wifid-supplicant.c
+index f41382e..8396d5f 100644
+--- a/src/wifi/wifid-supplicant.c
++++ b/src/wifi/wifid-supplicant.c
+@@ -1347,6 +1347,19 @@ static void supplicant_event_p2p_group_formation_failure(struct supplicant *s,
+ 	}
+ }
+ 
++static void supplicant_event_p2p_invitation_received(struct supplicant *s,
++						      struct wpas_message *ev)
++{
++	/*
++	 * MiracleCast does not persist P2P groups, so a source that
++	 * remembered our previous group will send a reinvitation that we
++	 * cannot accept. Restart P2P discovery so the source falls back to
++	 * a fresh GO negotiation instead of timing out.
++	 */
++	log_debug("P2P invitation received; restarting P2P discovery");
++	supplicant_p2p_start_scan(s);
++}
++
+ static void supplicant_event_ap_sta_connected(struct supplicant *s,
+ 					      struct wpas_message *ev)
+ {
+@@ -1397,16 +1410,33 @@ static void supplicant_event_ap_sta_connected(struct supplicant *s,
+ 
+ 	ifname = wpas_message_get_ifname(ev);
+ 	if (!ifname) {
+-		log_debug("no ifname in AP-STA-CONNECTED: %s",
+-			  wpas_message_get_raw(ev));
+-		return;
+-	}
+-
+-	g = find_group_by_ifname(s, ifname);
+-	if (!g) {
+-		log_debug("unknown ifname %s in AP-STA-CONNECTED: %s",
+-			  ifname, wpas_message_get_raw(ev));
+-		return;
++		/*
++		 * wpa_supplicant 2.10 P2P events do not carry the interface
++		 * name (the <3> prefix is a priority marker, not an ifname).
++		 * Fall back to the single active GO group, which is the only
++		 * group that can accept a client at this point.
++		 */
++		struct shl_dlist *i;
++
++		shl_dlist_for_each(i, &s->groups) {
++			g = shl_dlist_entry(i, struct supplicant_group, list);
++			if (g->go && !g->sp)
++				break;
++			g = NULL;
++		}
++		if (!g) {
++			log_debug("no active GO group for AP-STA-CONNECTED: %s",
++				  wpas_message_get_raw(ev));
++			return;
++		}
++		ifname = g->ifname;
++	} else {
++		g = find_group_by_ifname(s, ifname);
++		if (!g) {
++			log_debug("unknown ifname %s in AP-STA-CONNECTED: %s",
++				  ifname, wpas_message_get_raw(ev));
++			return;
++		}
+ 	}
+ 
+ 	log_debug("bind peer %s to existing local group %s", p2p_mac, ifname);
+@@ -1517,6 +1547,8 @@ static void supplicant_event(struct supplicant *s, struct wpas_message *m)
+ 			supplicant_event_ap_sta_connected(s, m);
+ 		else if (!strcmp(name, "AP-STA-DISCONNECTED"))
+ 			supplicant_event_ap_sta_disconnected(s, m);
++		else if (!strcmp(name, "P2P-INVITATION-RECEIVED"))
++			supplicant_event_p2p_invitation_received(s, m);
+ 		else
+ 			log_debug("unhandled wpas-event: %s",
+ 				  wpas_message_get_raw(m));
+@@ -1563,80 +1595,42 @@ static int supplicant_p2p_set_disallow_freq_fn(struct wpas *w,
+ 	return 0;
+ }
+ 
+-static int supplicant_init_p2p_peer_fn(struct wpas *w,
+-				       struct wpas_message *reply,
+-				       void *data)
++static int supplicant_init_p2p_peers_fn(struct wpas *w,
++					struct wpas_message *reply,
++					void *data)
+ {
+-	_wpas_message_unref_ struct wpas_message *m = NULL;
+-	_shl_free_ char *next = NULL;
+ 	struct supplicant *s = data;
+ 	const char *mac;
+ 	int r;
+ 
+-	/*
+-	 * Using P2P_PEER to get a list of initial peers is racy. If a peer
+-	 * exits while we iterate over the list, a "P2P_PEER NEXT-<addr>"
+-	 * command will fail. Furthermore, if we get a P2P-DEVICE-LOST event
+-	 * for a peer before we could add it, we will never handle the event.
+-	 * Blame whoever wrote that stupid wpas interface..
+-	 */
+-
+-	/* got P2P_PEER response */
++	/* got P2P_PEERS response */
+ 	--s->setup_cnt;
+ 
+-	/* FAIL means end-of-list */
+-	if (!wpas_message_is_fail(reply)) {
+-		r = wpas_message_read(reply, "s", &mac);
+-		if (r < 0) {
+-			log_vERR(r);
+-			goto error;
+-		}
+-
+-		wpas_message_rewind(reply);
+-		supplicant_parse_peer(s, reply);
+-
+-		r = wpas_message_new_request(s->bus_global,
+-					     "P2P_PEER",
+-					     &m);
+-		if (r < 0) {
+-			log_vERR(r);
+-			goto error;
+-		}
+-
+-		next = shl_strcat("NEXT-", mac);
+-		if (!next) {
+-			r = log_ENOMEM();
+-			goto error;
+-		}
++	/*
++	 * wpa_supplicant 2.10 removed "P2P_PEER FIRST"; use "P2P_PEERS"
++	 * which returns the whole list of P2P Device Addresses at once.
++	 */
++	if (wpas_message_is_fail(reply)) {
++		log_debug("P2P_PEERS returned FAIL (no initial peer list)");
++		supplicant_try_ready(s);
++		return 0;
++	}
+ 
+-		r = wpas_message_append(m, "s", next);
+-		if (r < 0) {
+-			log_vERR(r);
+-			goto error;
+-		}
++	while ((r = wpas_message_read(reply, "s", &mac)) >= 0) {
++		struct supplicant_peer *sp = NULL;
+ 
+-		r = wpas_call_async(s->bus_global,
+-				    m,
+-				    supplicant_init_p2p_peer_fn,
+-				    s,
+-				    0,
+-				    NULL);
+-		if (r < 0) {
+-			log_vERR(r);
+-			goto error;
+-		}
++		if (!mac || !*mac)
++			continue;
++		if (find_peer_by_p2p_mac(s, mac))
++			continue;
+ 
+-		/* require next P2P_PEER listing */
+-		++s->setup_cnt;
++		r = supplicant_peer_new(s, mac, &sp);
++		if (r < 0)
++			continue;
+ 	}
+ 
+ 	supplicant_try_ready(s);
+ 	return 0;
+-
+-error:
+-	log_warning("cannot read some initial P2P peers, ignoring");
+-	supplicant_try_ready(s);
+-	return 0;
+ }
+ 
+ static int supplicant_set_wifi_display_fn(struct wpas *w,
+@@ -1706,21 +1700,23 @@ static int supplicant_status_fn(struct wpas *w,
+ {
+ 	_wpas_message_unref_ struct wpas_message *m = NULL;
+ 	struct supplicant *s = data;
+-	const char *p2p_state = NULL, *wifi_display = NULL, *p2p_mac = NULL;
++	const char *p2p_mac = NULL;
++	const char *disallow_freq = NULL;
+ 	char *t;
+ 	int r;
+ 
+ 	/* STATUS received */
+ 	--s->setup_cnt;
+ 
+-	wpas_message_dict_read(reply, "p2p_state", 's', &p2p_state);
+-	wpas_message_dict_read(reply, "wifi_display", 's', &wifi_display);
++	/*
++	 * wpa_supplicant 2.10 no longer reports "p2p_state"/"wifi_display"
++	 * in STATUS. Detect P2P support via the presence of the P2P Device
++	 * address, and try to enable Wi-Fi Display unconditionally below.
++	 */
+ 	wpas_message_dict_read(reply, "p2p_device_address", 's', &p2p_mac);
+ 
+-	if (!p2p_state) {
++	if (!p2p_mac) {
+ 		log_warning("wpa_supplicant or driver does not support P2P");
+-	} else if (!strcmp(p2p_state, "DISABLED")) {
+-		log_warning("P2P support disabled on given interface");
+ 	} else {
+ 		s->has_p2p = true;
+ 
+@@ -1751,54 +1747,62 @@ static int supplicant_status_fn(struct wpas *w,
+ 			goto error;
+ 		}
+ 
+-		/* require P2P_SET disallow_freq response */
+-		++s->setup_cnt;
++		/*
++		 * Optional P2P disallow_freq, controlled by
++		 * MIRACLE_DISALLOW_FREQ. The old hardcoded "5180-5900"
++		 * blocked the entire 5 GHz band, forcing P2P onto 2.4 GHz
++		 * and thereby breaking single-radio STA+P2P coexistence
++		 * whenever the STA is on 5 GHz. Default: no restriction.
++		 */
++		disallow_freq = getenv("MIRACLE_DISALLOW_FREQ");
++		if (disallow_freq && *disallow_freq) {
++			r = wpas_message_new_request(s->bus_global,
++						     "P2P_SET",
++						     &m);
++			if (r < 0) {
++				log_vERR(r);
++				goto error;
++			}
+ 
+-		r = wpas_message_new_request(s->bus_global,
+-					     "P2P_SET",
+-					     &m);
+-		if (r < 0) {
+-			log_vERR(r);
+-			goto error;
+-		}
++			r = wpas_message_append(m, "ss",
++						"disallow_freq",
++						disallow_freq);
++			if (r < 0) {
++				log_vERR(r);
++				goto error;
++			}
+ 
+-		r = wpas_message_append(m, "ss", "disallow_freq", "5180-5900");
+-		if (r < 0) {
+-			log_vERR(r);
+-			goto error;
+-		}
++			++s->setup_cnt;
+ 
+-		r = wpas_call_async(s->bus_global,
+-				    m,
+-				    supplicant_p2p_set_disallow_freq_fn,
+-				    s,
+-				    0,
+-				    NULL);
+-		if (r < 0) {
+-			log_vERR(r);
+-			goto error;
++			r = wpas_call_async(s->bus_global,
++					    m,
++					    supplicant_p2p_set_disallow_freq_fn,
++					    s,
++					    0,
++					    NULL);
++			if (r < 0) {
++				log_vERR(r);
++				goto error;
++			}
+ 		}
+ 
+-		/* require P2P_PEER listing */
++		/*
++		 * wpa_supplicant 2.10 replaced "P2P_PEER FIRST" (deprecated)
++		 * with "P2P_PEERS [discovered]". Fetch the initial peer list.
++		 */
+ 		++s->setup_cnt;
+ 
+ 		r = wpas_message_new_request(s->bus_global,
+-					     "P2P_PEER",
++					     "P2P_PEERS",
+ 					     &m);
+ 		if (r < 0) {
+ 			log_vERR(r);
+ 			goto error;
+ 		}
+ 
+-		r = wpas_message_append(m, "s", "FIRST");
+-		if (r < 0) {
+-			log_vERR(r);
+-			goto error;
+-		}
+-
+ 		r = wpas_call_async(s->bus_global,
+ 				    m,
+-				    supplicant_init_p2p_peer_fn,
++				    supplicant_init_p2p_peers_fn,
+ 				    s,
+ 				    0,
+ 				    NULL);
+@@ -1808,9 +1812,8 @@ static int supplicant_status_fn(struct wpas *w,
+ 		}
+ 	}
+ 
+-	if (!wifi_display) {
+-		log_warning("wpa_supplicant does not support wifi-display");
+-	} else if (s->has_p2p) {
++	/* 2.10: no wifi_display in STATUS; just try to enable it. */
++	if (s->has_p2p) {
+ 		s->has_wfd = true;
+ 
+ 		/* require SET response */
+@@ -2613,6 +2616,9 @@ static int supplicant_timer_fn(sd_event_source *source,
+ static int supplicant_write_config(struct supplicant *s)
+ {
+ 	_shl_free_ char *path = NULL;
++	const char *go_intent_env, *oper_ch, *oper_cls;
++	const char *sta_ssid, *sta_psk;
++	unsigned int go_intent;
+ 	FILE *f;
+ 	int r;
+ 
+@@ -2625,6 +2631,18 @@ static int supplicant_write_config(struct supplicant *s)
+ 	if (!f)
+ 		return log_ERRNO();
+ 
++	/*
++	 * GO intent can be overridden via MIRACLE_GO_INTENT. For the
++	 * "keep online" coexistence mode the sink should become the GO
++	 * (intent 15) so the group channel can be pinned next to the STA.
++	 */
++	go_intent = s->l->go_intent ?: 0;
++	go_intent_env = getenv("MIRACLE_GO_INTENT");
++	if (go_intent_env && *go_intent_env)
++		go_intent = (unsigned int)strtoul(go_intent_env, NULL, 0);
++	if (go_intent > 15)
++		go_intent = 15;
++
+ 	r = fprintf(f,
+ 		"# Generated configuration - DO NOT EDIT!\n"
+ 		"device_name=%s\n"
+@@ -2632,21 +2650,60 @@ static int supplicant_write_config(struct supplicant *s)
+ 		"config_methods=%s\n"
+ 		"driver_param=%s\n"
+ 		"ap_scan=%s\n"
+-		"p2p_go_intent=%d\n"
+-		"# End of configuration\n",
++		"p2p_go_intent=%u\n",
+ 
+ 		s->l->friendly_name ?: "unknown",
+ 		"1-0050F204-1",
+ 		s->l->config_methods ?: "pbc",
+ 		s->l->driver_param ?: "",
+ 		"1",
+-		s->l->go_intent ?: 0);
++		go_intent);
+ 	if (r < 0) {
+ 		r = log_ERRNO();
+ 		fclose(f);
+ 		return r;
+ 	}
+ 
++	/*
++	 * Pin the P2P operating channel. With MIRACLE_P2P_OPER_CHANNEL and
++	 * MIRACLE_P2P_OPER_REG_CLASS the sink's GO is forced onto the same
++	 * channel as the STA, which is required for single-radio
++	 * STA + P2P-GO coexistence.
++	 */
++	oper_ch = getenv("MIRACLE_P2P_OPER_CHANNEL");
++	oper_cls = getenv("MIRACLE_P2P_OPER_REG_CLASS");
++	if (oper_ch && *oper_ch) {
++		fprintf(f, "p2p_oper_channel=%s\n", oper_ch);
++		/* Pin the listen channel as well: GO negotiation must also
++		 * happen on the STA channel for single-radio coexistence.
++		 * Otherwise negotiation frames go out on 2.4 GHz while the
++		 * STA holds 5 GHz, and the handshake times out. */
++		fprintf(f, "p2p_listen_channel=%s\n", oper_ch);
++	}
++	if (oper_cls && *oper_cls) {
++		fprintf(f, "p2p_oper_reg_class=%s\n", oper_cls);
++		fprintf(f, "p2p_listen_reg_class=%s\n", oper_cls);
++	}
++
++	/*
++	 * Inject a STA network block so a single wpa_supplicant instance can
++	 * keep the station association alive while also serving as P2P GO.
++	 */
++	sta_ssid = getenv("MIRACLE_STA_SSID");
++	sta_psk = getenv("MIRACLE_STA_PSK");
++	if (sta_ssid && *sta_ssid && sta_psk && *sta_psk) {
++		fprintf(f,
++			"network={\n"
++			"\tssid=\"%s\"\n"
++			"\tpsk=\"%s\"\n"
++			"\tkey_mgmt=WPA-PSK\n"
++			"\tscan_ssid=1\n"
++			"}\n",
++			sta_ssid, sta_psk);
++	}
++
++	fprintf(f, "# End of configuration\n");
++
+ 	fclose(f);
+ 	free(s->conf_path);
+ 	s->conf_path = path;
