@@ -8,15 +8,9 @@
 set -u
 
 LOG="${1:-/tmp/sinkctl_7612.log}"
-
-# ==== 按需修改：桌面用户与显示环境 ====
-# 这是弹出 PIN 窗口所需的图形环境参数，通常由 systemd 服务或手动脚本以 root 运行，
-# 需要以桌面用户身份在正确 DISPLAY 上弹窗。
-DISPLAY_USER="${DISPLAY_USER:-$SUDO_USER}"   # 桌面用户名（root 运行时会取 sudo 调用者）
-DISPLAY_USER="${DISPLAY_USER:-$USER}"        # 兜底：当前用户
-export DISPLAY="${DISPLAY:-:0}"
-export XAUTHORITY="${XAUTHORITY:-/run/user/1000/gdm/Xauthority}"
-RUNAS="sudo -u $DISPLAY_USER env DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY"
+export DISPLAY=:0
+export XAUTHORITY=/run/user/1000/gdm/Xauthority
+RUNAS="sudo -u tang env DISPLAY=:0 XAUTHORITY=/run/user/1000/gdm/Xauthority"
 
 # 当前显示的 PIN 弹窗 PID
 PIN_PID=""
@@ -62,6 +56,28 @@ show_pin() {
 
 echo "[$(date +%H:%M:%S)] 开始监听 $LOG (PIN 弹窗)"
 
+# 清理 sink 侧 P2P 持久化组记录
+# 关键：MiracleCast 不持久化组，但 wpa_supplicant 会在每次成功连接后自动
+# 生成 P2P-PERSISTENT 组。残留的旧组会让源端下次发 invitation 走捷径，
+# 导致 WPS PIN 校验失败（表现为"必须删掉 Windows 设备记录才能连"）。
+# 断开/失败时清掉，保证下次是干净配对。
+clear_p2p_group() {
+    local conf iface nets n cleaned=""
+    for conf in /run/miracle/wifi/*.conf; do
+        [ -f "$conf" ] || continue
+        iface=$(basename "$conf" | sed -E 's/-[0-9]+\.conf$//')
+        nets=$(/sbin/wpa_cli -p /run/miracle/wifi -i "$iface" list_networks 2>/dev/null \
+               | awk '/P2P-PERSISTENT/{print $1}')
+        for n in $nets; do
+            /sbin/wpa_cli -p /run/miracle/wifi -i "$iface" remove_network "$n" >/dev/null 2>&1
+            cleaned="$cleaned $n"
+        done
+    done
+    if [ -n "$cleaned" ]; then
+        log "已清理 sink 侧 P2P 持久化组:$cleaned"
+    fi
+}
+
 # 用 tail -F 持续跟踪日志
 tail -n0 -F "$LOG" 2>/dev/null | while IFS= read -r line; do
     clean=$(printf '%s' "$line" | sed 's/\x1b\[[0-9;]*m//g')
@@ -80,17 +96,22 @@ tail -n0 -F "$LOG" 2>/dev/null | while IFS= read -r line; do
             close_pin
             # 保持常亮
             wake
+            # 连接已建立（RTP 流不受凭据影响），延迟清理本次自动生成的
+            # persistent group，避免下次连接时旧组干扰 WPS PIN 校验。
+            ( sleep 8; clear_p2p_group ) &
             ;;
-        # 断开 → 关 PIN（如果有残留），恢复熄屏
+        # 断开 → 关 PIN（如果有残留），恢复熄屏，清理旧组
         *"SINK disconnected"*)
             close_pin
             $RUNAS xset +dpms 2>/dev/null
             log "投屏断开，恢复熄屏"
+            clear_p2p_group
             ;;
-        # FAIL → 关旧 PIN（连接失败）
+        # FAIL → 关旧 PIN（连接失败），清理可能残留的旧组
         *"FAIL"*)
             log "连接失败，关闭 PIN 弹窗"
             close_pin
+            clear_p2p_group
             ;;
     esac
 done
