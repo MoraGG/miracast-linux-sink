@@ -2,7 +2,7 @@
 
 让 Windows 笔记本 / 安卓手机通过 **Win+K / 无线投屏** 把画面投到 Linux 机器上，Linux 机器作为 **Miracast 接收端（sink）**，在 5 GHz Wi-Fi Direct 链路上渲染画面 + 音频。
 
-> 本项目基于 [MiracleCast](https://github.com/albfan/miraclecast)（补丁版），解决了其长期存在的 Windows→Linux 投屏无法出画面、RTP 端口、GO 角色、invitation 死循环等问题，并补齐了 **PIN 自动弹窗 + 屏幕常亮 + systemd 自启动/守护** 的完整生产化能力。
+> 本项目基于 [MiracleCast](https://github.com/albfan/miraclecast)（补丁版），解决了其长期存在的 Windows→Linux 投屏无法出画面、RTP 端口、GO 角色、invitation 死循环等问题，并补齐了 **PBC 免 PIN 连接 + 屏幕常亮 + systemd 自启动/守护 + 崩溃自愈** 的完整生产化能力。
 
 ---
 
@@ -10,9 +10,9 @@
 
 - ✅ Windows **Win+K** / 安卓「无线投屏」直连，画面 + 音频渲染
 - ✅ **5 GHz P2P**（ch36 / 80 MHz），比 2.4G 延迟明显更低
-- ✅ **PIN 自动弹窗**：投屏设备请求连接时，Linux 桌面自动弹出 PIN 并亮屏
-- ✅ 连接后 PIN 自动消失，投屏期间屏幕常亮，断开后恢复熄屏
-- ✅ **systemd 自启动 + 守护**：崩溃自动重启，开机即用
+- ✅ **PBC 免 PIN 连接**：Win+K 直接连上，无需输入 PIN
+- ✅ 投屏期间屏幕常亮，断开后自动恢复熄屏
+- ✅ **systemd 自启动 + 守护 + 崩溃自愈**：supplicant 崩溃后 5 秒内自动恢复广播
 - ✅ 上网卡与投屏卡**完全独立**，互不影响
 
 ---
@@ -79,9 +79,10 @@ FRIENDLY_NAME="tang-X5-Pro" # 投屏时显示的名称
 
 查询你的网卡接口名：`ip link` 或 `nmcli dev`。
 
-### 2. 配置 PIN 弹窗的桌面环境
+### 2. 配置桌面环境（用于投屏时长亮）
 
-编辑 `miracast-pin-popup.sh` 和 `miracast-sink.service`，按需修改：
+`miracast-pin-popup.sh` 会在投屏时通过 `gsettings` 禁止 GNOME 自动熄屏（无需输 PIN，PBC 模式）。
+脚本会自动从 `gdm/Xauthority` 推断桌面用户。如需手动指定，编辑脚本和 `miracast-sink.service`：
 
 - `DISPLAY=:0`：你的 X11 显示号（`echo $DISPLAY` 查看）
 - `XAUTHORITY=/run/user/1000/gdm/Xauthority`：你的 X 授权文件（`echo $XAUTHORITY` 查看）
@@ -105,9 +106,9 @@ sudo systemctl enable --now miracast-sink
 systemctl status miracast-sink
 
 # 投屏：投屏设备上 Win+K（或无线投屏）→ 选择 FRIENDLY_NAME
-# 1. Linux 屏幕自动亮起并弹出 PIN
-# 2. 在投屏设备输入 PIN
-# 3. 连接成功，PIN 消失，屏幕常亮
+# 1. 直接连接（PBC 免 PIN，无需输入任何验证码）
+# 2. 连接成功后屏幕自动常亮
+# 3. 断开后自动恢复熄屏
 ```
 
 ### 手动启动（不用 systemd 时）
@@ -127,13 +128,17 @@ sudo ./miracast-start.sh
 3. **缺 `wfd_connector_type` 字段**：需补 `07`。
 4. **缺 `wfd_idr_request_capability` 字段**：需补 `1`。
 
-### invitation 死循环
+### invitation 与重连
 
-Windows 记住旧 P2P 组后，重连会发 invitation 想恢复旧组；sink 侧 wpa_supplicant 重启后丢了 persistent group，无法接受。补丁已在收到 invitation 时主动 `pbc` connect，打破死循环，让 Windows 回退到正常 GO 协商。
+Windows 记住旧 P2P 组后，重连会发 `P2P-INVITATION` 想恢复旧组；sink 不持久化组，无法接受（`unknown-network`）。补丁在收到 invitation 时发 `P2P_REJECT` 明确拒绝，让 Windows 回退到正常 GO 协商。**注意：不要在 invitation 回调里主动发起 PBC connect——这会让 mt76x2u 的 wpa_supplicant 崩溃（HUP）。**
 
-### MT7612U 的 PBC 不稳定
+### 关于 PBC 免 PIN
 
-实测 MT7612U（`mt76x2u` 驱动）的 PBC 模式会反复 `DEAUTH_LEAVING`，**PIN 模式稳定**，因此本项目用 PIN + 屏幕自动弹窗弥补操作负担。
+本项目默认用 PBC（`config_methods=pbc`）实现免 PIN 连接。此前"PBC 不稳定"的说法源于在 invitation 回调里同步主动调用 pbc（会崩），而**自然协商走 PBC 完全稳定**。首次连接可稳定免 PIN。
+
+### supplicant 崩溃自愈
+
+mt76x2u 在断开投屏拆除 P2P 组时，wpa_supplicant 可能崩溃（HUP）。守护循环监测 supplicant PID，一旦变化就在 5 秒内整体重启服务，重新发起 P2P 广播，避免 sink"假在线"。
 
 ### 维护提醒
 
@@ -148,7 +153,7 @@ miracast-linux-sink/
 ├── README.md                 # 本文档
 ├── miracast-start.sh         # 手动一键启动（备用）
 ├── miracast-service.sh       # systemd 执行体（前台阻塞 + 守护循环）
-├── miracast-pin-popup.sh     # PIN 弹窗 + 亮屏/常亮 + 断开恢复
+├── miracast-pin-popup.sh     # 投屏亮屏/常亮 + 断开恢复（历史名，保留兼容）
 ├── miracast-sink.service     # systemd 服务单元
 └── patches/
     └── wpa210-compat+coexist.patch   # MiracleCast 兼容补丁
@@ -159,6 +164,7 @@ miracast-linux-sink/
 ## 已知限制
 
 - **延迟**：Miracast 端到端仍有 H.264 采集+编码延迟（在 Windows 端）。5G 已到协议较优水平，但无法做到 <100ms。
+- **重连**：Windows 记住旧 P2P 配对后，偶尔会卡在 invitation 阶段。若重连失败，在 Windows 设置里删除一次 `FRIENDLY_NAME` 设备记录再连即可。这是 Windows Miracast 配对缓存与 Linux wpa_supplicant P2P 的平台兼容差异，非本项目 bug（Android 端如 CastKu 因有框架级 `CONNECTION_REQUEST_ACCEPT` API 可做到免删记录重连，Linux wpa_supplicant 无等价机制）。
 - **若需极低延迟**（游戏/鼠标完全跟手）：Miracast 协议到极限，需换 **Sunshine + Moonlight**（局域网串流，非 P2P，延迟 10-20ms）。
 
 ---

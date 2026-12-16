@@ -1,3 +1,52 @@
+diff --git a/res/miracle-gst b/res/miracle-gst
+index 9a2a4db..5ee2889 100755
+--- a/res/miracle-gst
++++ b/res/miracle-gst
+@@ -75,7 +75,7 @@ then
+   RUN+="--gst-debug=${DEBUG} "
+ fi
+ 
+-RUN+="udpsrc port=$PORT caps=\"application/x-rtp, media=video\" ! rtpjitterbuffer latency=100 ! rtpmp2tdepay ! tsdemux "
++RUN+="udpsrc port=$PORT caps=\"application/x-rtp, media=video\" ! rtpjitterbuffer latency=20 ! rtpmp2tdepay ! tsdemux "
+ 
+ if [ $AUDIO == '1' ]
+ then
+diff --git a/src/ctl/ctl-sink.c b/src/ctl/ctl-sink.c
+index dd89fa4..2e4826c 100644
+--- a/src/ctl/ctl-sink.c
++++ b/src/ctl/ctl-sink.c
+@@ -119,11 +119,20 @@ static void sink_handle_get_parameter(struct ctl_sink *s,
+     }
+     check_and_response_option(WFD_AUDIO_CODECS, wfd_audio_codecs);
+ 
+-    /* wfd_client_rtp_ports */
++    /* wfd_client_rtp_ports
++     * RTP must use a distinct non-privileged UDP port (1024..65534), NOT the
++     * RTSP control port (7236). Windows rejects a sink that advertises 7236
++     * here and aborts the capability negotiation before M4/SET_PARAMETER. */
+     char wfd_client_rtp_ports[128];
+-    sprintf(wfd_client_rtp_ports, "RTP/AVP/UDP;unicast %d 0 mode=play", rstp_port);
++    sprintf(wfd_client_rtp_ports, "RTP/AVP/UDP;unicast %d 0 mode=play", rstp_port + 1);
+     check_and_response_option("wfd_client_rtp_ports", wfd_client_rtp_ports);
+ 
++    /* wfd_connector_type — requested by Windows, must be answered */
++    check_and_response_option("wfd_connector_type", "07");
++
++    /* wfd_idr_request_capability — requested by Windows, must be answered */
++    check_and_response_option("wfd_idr_request_capability", "1");
++
+     if (protocol_extensions != NULL) {
+         GList* extension_keys = g_hash_table_get_keys(protocol_extensions);
+         for (int i = 0; i<g_list_length(extension_keys); i++) {
+@@ -343,7 +352,7 @@ static void sink_handle_set_parameter(struct ctl_sink *s,
+ 			return cli_vERR(r);
+ 
+ 		char rtsp_setup[128];
+-		sprintf(rtsp_setup, "RTP/AVP/UDP;unicast;client_port=%d", rstp_port);
++		sprintf(rtsp_setup, "RTP/AVP/UDP;unicast;client_port=%d", rstp_port + 1);
+ 		r = rtsp_message_append(rep, "<s>", "Transport", rtsp_setup);
+ 		if (r < 0)
+ 			return cli_vERR(r);
 diff --git a/src/ctl/ctl-wifi.c b/src/ctl/ctl-wifi.c
 index 2e06e72..d04cefc 100644
 --- a/src/ctl/ctl-wifi.c
@@ -84,7 +133,7 @@ index 9ffe5b5..1683f1c 100644
  int ctl_peer_disconnect(struct ctl_peer *p);
  
 diff --git a/src/ctl/sinkctl.c b/src/ctl/sinkctl.c
-index 29af4b0..332fe31 100644
+index 29af4b0..411438c 100644
 --- a/src/ctl/sinkctl.c
 +++ b/src/ctl/sinkctl.c
 @@ -417,19 +417,39 @@ static int sink_timeout_fn(sd_event_source *s, uint64_t usec, void *data)
@@ -140,31 +189,125 @@ index 29af4b0..332fe31 100644
  	}
  
  	return 0;
+@@ -524,7 +544,7 @@ void launch_player(struct ctl_sink *s) {
+ 		argv[i++] = gst_scale_res;
+ 	}
+ 	argv[i++] = "-p";
+-	sprintf(port, "%d", rstp_port);
++	sprintf(port, "%d", rstp_port + 1);
+ 	argv[i++] = port;
+ 
+ 	if (s->hres && s->vres) {
 diff --git a/src/wifi/wifid-supplicant.c b/src/wifi/wifid-supplicant.c
-index f41382e..8396d5f 100644
+index f41382e..ad4d8b0 100644
 --- a/src/wifi/wifid-supplicant.c
 +++ b/src/wifi/wifid-supplicant.c
-@@ -1347,6 +1347,19 @@ static void supplicant_event_p2p_group_formation_failure(struct supplicant *s,
+@@ -1347,6 +1347,104 @@ static void supplicant_event_p2p_group_formation_failure(struct supplicant *s,
  	}
  }
  
++static void supplicant_p2p_reject_peer(struct supplicant *s, const char *mac)
++{
++	_wpas_message_unref_ struct wpas_message *m = NULL;
++	int r;
++
++	if (!s || !mac)
++		return;
++
++	r = wpas_message_new_request(s->bus_global, "P2P_REJECT", &m);
++	if (r < 0) {
++		log_vERR(r);
++		return;
++	}
++
++	r = wpas_message_append(m, "s", mac);
++	if (r < 0) {
++		log_vERR(r);
++		return;
++	}
++
++	r = wpas_call_async(s->bus_global, m, NULL, NULL, 0, NULL);
++	if (r < 0)
++		log_vERR(r);
++	else
++		log_debug("sent P2P_REJECT to %s (decline stale invitation)", mac);
++}
++
++/*
++ * Actively request provisioning discovery with the display method. This
++ * forces wpa_supplicant to generate a PIN and emit P2P-PROV-DISC-SHOW-PIN,
++ * which drives the normal PIN popup + GO negotiation. Unlike an active PBC
++ * connect this is safe on mt76x2u (no supplicant crash). Used when a stale
++ * invitation must be turned into a fresh PIN pairing instead of relying on
++ * the source to fall back on its own (which is unreliable).
++ */
++static void supplicant_p2p_prov_disc_display(struct supplicant *s, const char *mac)
++{
++	_wpas_message_unref_ struct wpas_message *m = NULL;
++	int r;
++
++	if (!s || !mac)
++		return;
++
++	r = wpas_message_new_request(s->bus_global, "P2P_PROV_DISC", &m);
++	if (r < 0) {
++		log_vERR(r);
++		return;
++	}
++
++	r = wpas_message_append(m, "ss", mac, "display");
++	if (r < 0) {
++		log_vERR(r);
++		return;
++	}
++
++	r = wpas_call_async(s->bus_global, m, NULL, NULL, 0, NULL);
++	if (r < 0)
++		log_vERR(r);
++	else
++		log_debug("sent P2P_PROV_DISC %s display (force fresh PIN pairing)", mac);
++}
++
 +static void supplicant_event_p2p_invitation_received(struct supplicant *s,
 +						      struct wpas_message *ev)
 +{
++	struct supplicant_peer *sp;
++	const char *mac;
++	int r;
++
 +	/*
-+	 * MiracleCast does not persist P2P groups, so a source that
-+	 * remembered our previous group will send a reinvitation that we
-+	 * cannot accept. Restart P2P discovery so the source falls back to
-+	 * a fresh GO negotiation instead of timing out.
++	 * MiracleCast does not persist P2P groups, so a source that remembered
++	 * our previous group will send a reinvitation we cannot accept
++	 * ("unknown-network"). Explicitly P2P_REJECT it — this is the most
++	 * stable behaviour observed (0 crashes). An active PBC connect here
++	 * crashed mt76x2u's supplicant, so never do that.
 +	 */
-+	log_debug("P2P invitation received; restarting P2P discovery");
++	r = wpas_message_dict_read(ev, "go_dev_addr", 's', &mac);
++	if (r < 0)
++		r = wpas_message_dict_read(ev, "sa", 's', &mac);
++	if (r < 0) {
++		log_debug("no go_dev_addr/sa in P2P-INVITATION-RECEIVED: %s",
++			  wpas_message_get_raw(ev));
++		supplicant_p2p_start_scan(s);
++		return;
++	}
++
++	sp = find_peer_by_p2p_mac(s, mac);
++	if (sp && sp->g) {
++		log_debug("invitation from already connected peer %s; ignoring",
++			  mac);
++		return;
++	}
++
++	log_debug("invitation from %s; rejecting stale invitation", mac);
++	supplicant_p2p_reject_peer(s, mac);
 +	supplicant_p2p_start_scan(s);
 +}
 +
  static void supplicant_event_ap_sta_connected(struct supplicant *s,
  					      struct wpas_message *ev)
  {
-@@ -1397,16 +1410,33 @@ static void supplicant_event_ap_sta_connected(struct supplicant *s,
+@@ -1397,16 +1495,33 @@ static void supplicant_event_ap_sta_connected(struct supplicant *s,
  
  	ifname = wpas_message_get_ifname(ev);
  	if (!ifname) {
@@ -208,7 +351,7 @@ index f41382e..8396d5f 100644
  	}
  
  	log_debug("bind peer %s to existing local group %s", p2p_mac, ifname);
-@@ -1517,6 +1547,8 @@ static void supplicant_event(struct supplicant *s, struct wpas_message *m)
+@@ -1517,6 +1632,8 @@ static void supplicant_event(struct supplicant *s, struct wpas_message *m)
  			supplicant_event_ap_sta_connected(s, m);
  		else if (!strcmp(name, "AP-STA-DISCONNECTED"))
  			supplicant_event_ap_sta_disconnected(s, m);
@@ -217,7 +360,7 @@ index f41382e..8396d5f 100644
  		else
  			log_debug("unhandled wpas-event: %s",
  				  wpas_message_get_raw(m));
-@@ -1563,80 +1595,42 @@ static int supplicant_p2p_set_disallow_freq_fn(struct wpas *w,
+@@ -1563,80 +1680,42 @@ static int supplicant_p2p_set_disallow_freq_fn(struct wpas *w,
  	return 0;
  }
  
@@ -320,7 +463,7 @@ index f41382e..8396d5f 100644
  }
  
  static int supplicant_set_wifi_display_fn(struct wpas *w,
-@@ -1706,21 +1700,23 @@ static int supplicant_status_fn(struct wpas *w,
+@@ -1706,21 +1785,23 @@ static int supplicant_status_fn(struct wpas *w,
  {
  	_wpas_message_unref_ struct wpas_message *m = NULL;
  	struct supplicant *s = data;
@@ -350,7 +493,7 @@ index f41382e..8396d5f 100644
  	} else {
  		s->has_p2p = true;
  
-@@ -1751,54 +1747,62 @@ static int supplicant_status_fn(struct wpas *w,
+@@ -1751,54 +1832,62 @@ static int supplicant_status_fn(struct wpas *w,
  			goto error;
  		}
  
@@ -445,7 +588,7 @@ index f41382e..8396d5f 100644
  				    s,
  				    0,
  				    NULL);
-@@ -1808,9 +1812,8 @@ static int supplicant_status_fn(struct wpas *w,
+@@ -1808,9 +1897,8 @@ static int supplicant_status_fn(struct wpas *w,
  		}
  	}
  
@@ -457,7 +600,7 @@ index f41382e..8396d5f 100644
  		s->has_wfd = true;
  
  		/* require SET response */
-@@ -2613,6 +2616,9 @@ static int supplicant_timer_fn(sd_event_source *source,
+@@ -2613,6 +2701,9 @@ static int supplicant_timer_fn(sd_event_source *source,
  static int supplicant_write_config(struct supplicant *s)
  {
  	_shl_free_ char *path = NULL;
@@ -467,7 +610,7 @@ index f41382e..8396d5f 100644
  	FILE *f;
  	int r;
  
-@@ -2625,6 +2631,18 @@ static int supplicant_write_config(struct supplicant *s)
+@@ -2625,6 +2716,18 @@ static int supplicant_write_config(struct supplicant *s)
  	if (!f)
  		return log_ERRNO();
  
@@ -486,7 +629,7 @@ index f41382e..8396d5f 100644
  	r = fprintf(f,
  		"# Generated configuration - DO NOT EDIT!\n"
  		"device_name=%s\n"
-@@ -2632,21 +2650,60 @@ static int supplicant_write_config(struct supplicant *s)
+@@ -2632,21 +2735,60 @@ static int supplicant_write_config(struct supplicant *s)
  		"config_methods=%s\n"
  		"driver_param=%s\n"
  		"ap_scan=%s\n"

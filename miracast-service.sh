@@ -12,12 +12,12 @@
 
 set -u
 
-# 脚本所在目录（用于定位同目录的其他脚本，避免硬编码个人路径）
+# 脚本所在目录（定位同目录脚本，避免硬编码个人路径）
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ==== 按需修改 ====
 IFACE="wlx000e8e94aa6d"          # 投屏网卡（MT7612U，按实际接口名改）
-FRIENDLY_NAME="tang-X5-Pro"      # 投屏显示名称（可改成任意名字）
+FRIENDLY_NAME="tang-X5-Pro"      # 投屏显示名称（可改任意名字）
 # ==== 以下一般不用改 ====
 SINK_LOG="/tmp/sinkctl_7612.log"
 WIFID_LOG="/tmp/wifid_7612.log"
@@ -39,6 +39,8 @@ cleanup() {
         case "$args" in *"/run/miracle/wifi"*) kill "$pid" 2>/dev/null;; esac
     done
     sleep 2
+    # 完全重建 wifi 运行目录（清掉旧 socket / 配置 / 残留组）。
+    # 稳定方案：Miracast 不持久化组，重连时靠 P2P_REJECT 让 Windows 回退。
     rm -rf /run/miracle/wifi
     mkdir -p /run/miracle/wifi
     # 清理旧日志文件（避免属主/权限残留导致 root 重定向失败）
@@ -64,7 +66,7 @@ ip link set "$IFACE" up
 sleep 1
 
 log "起 wifid（PIN 认证）"
-env miracle-wifid --log-level debug --config-methods "display pin" -i "$IFACE" \
+env miracle-wifid --log-level debug --config-methods "pbc" -i "$IFACE" \
     > "$WIFID_LOG" 2>&1 &
 WIFID_PID=$!
 sleep 4
@@ -94,7 +96,24 @@ PIN_PID=$!
 
 log "✅ sink 服务已就绪（wifid=$WIFID_PID, pin=$PIN_PID）"
 
-# ---- 前台守护循环：检测关键进程存活 ----
+# 记录初始 ifindex 和 supplicant PID。
+# 关键（2026-12-16 确认的崩溃路径）：断开投屏→P2P 组拆除→mt76x2u 的
+# supplicant 崩溃(HUP)→wifid 自动重启 supplicant，但：
+#   - 有时 ifindex 变化（90→111）
+#   - 有时 ifindex 不变，只是 supplicant PID 变化
+# 两种情况 wifid 都【不会】重发 P2P_FIND、sinkctl 也【不会】重新 run，
+# 导致 sink 停止广播 → 下次连不上。检测到任一变化就整体重启走完整流程。
+INIT_IDX=$(cat /sys/class/net/$IFACE/ifindex 2>/dev/null)
+# 等 supplicant 起来后记录其 PID（最多等 10s，每 0.5s 试一次）
+INIT_WPAS_PID=""
+for i in $(seq 1 20); do
+    INIT_WPAS_PID=$(pgrep -f "wpa_supplicant.*-i $IFACE" | head -1)
+    [ -n "$INIT_WPAS_PID" ] && break
+    sleep 0.5
+done
+log "初始状态: ifindex=$INIT_IDX supplicant_pid=${INIT_WPAS_PID:-无}"
+
+# ---- 前台守护循环：检测进程存活 + ifindex/supplicant PID 变化 ----
 while true; do
     sleep 5
     # wifid 挂了 → 整体退出，systemd 重启
@@ -105,6 +124,23 @@ while true; do
     # sinkctl 挂了 → 整体退出，systemd 重启
     if ! pgrep -x miracle-sinkctl >/dev/null 2>&1; then
         log "sinkctl 退出，触发重启"
+        exit 1
+    fi
+    # supplicant PID 变化（崩溃重启）→ P2P_FIND/run 未恢复 → 整体重启
+    CUR_WPAS_PID=$(pgrep -f "wpa_supplicant.*-i $IFACE" | head -1)
+    if [ -n "$INIT_WPAS_PID" ]; then
+        if [ -z "$CUR_WPAS_PID" ]; then
+            log "supplicant 消失（grace period 或崩溃），触发整体重启自愈"
+            exit 1
+        elif [ "$CUR_WPAS_PID" != "$INIT_WPAS_PID" ]; then
+            log "supplicant PID 变化 ($INIT_WPAS_PID → $CUR_WPAS_PID)，触发整体重启自愈"
+            exit 1
+        fi
+    fi
+    # ifindex 变化 → link 重建 → 整体重启
+    CUR_IDX=$(cat /sys/class/net/$IFACE/ifindex 2>/dev/null)
+    if [ -n "$CUR_IDX" ] && [ -n "$INIT_IDX" ] && [ "$CUR_IDX" != "$INIT_IDX" ]; then
+        log "ifindex 变化 ($INIT_IDX → $CUR_IDX)，触发整体重启自愈"
         exit 1
     fi
 done

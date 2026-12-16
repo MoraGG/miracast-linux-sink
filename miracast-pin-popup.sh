@@ -8,9 +8,36 @@
 set -u
 
 LOG="${1:-/tmp/sinkctl_7612.log}"
-export DISPLAY=:0
-export XAUTHORITY=/run/user/1000/gdm/Xauthority
-RUNAS="sudo -u tang env DISPLAY=:0 XAUTHORITY=/run/user/1000/gdm/Xauthority"
+
+# ==== 桌面用户与显示环境（自动推断，一般不用改）====
+# systemd 以 root 运行时 SUDO_USER/USER 都是 root，不能直接用。
+# 从 gdm 的 Xauthority 文件所有者推断真正的桌面用户（最可靠）。
+DISPLAY_USER="${DISPLAY_USER:-}"
+if [ -z "$DISPLAY_USER" ]; then
+    for xauth in /run/user/*/gdm/Xauthority; do
+        [ -f "$xauth" ] || continue
+        owner=$(stat -c '%U' "$xauth" 2>/dev/null)
+        if [ -n "$owner" ] && [ "$owner" != "root" ]; then
+            DISPLAY_USER="$owner"
+            XAUTHORITY="$xauth"
+            break
+        fi
+    done
+fi
+DISPLAY_USER="${DISPLAY_USER:-$SUDO_USER}"    # 兜底：sudo 调用者
+DISPLAY_USER="${DISPLAY_USER:-$USER}"         # 兜底：当前用户
+DISPLAY_NUM="${DISPLAY_NUM:-:0}"
+XAUTHORITY="${XAUTHORITY:-/run/user/1000/gdm/Xauthority}"
+# 桌面用户的 uid 与 session bus（GNOME 设置必须通过它生效）
+DESKTOP_UID=$(id -u "$DISPLAY_USER" 2>/dev/null || echo 1000)
+DBUS_SESSION="unix:path=/run/user/$DESKTOP_UID/bus"
+
+export DISPLAY="$DISPLAY_NUM"
+export XAUTHORITY="$XAUTHORITY"
+RUNAS="sudo -u $DISPLAY_USER env DISPLAY=$DISPLAY_NUM XAUTHORITY=$XAUTHORITY DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION"
+
+# 保存 GNOME 原始熄屏设置（只保存一次），断开时恢复
+SAVED_STATE="/tmp/miracast-gnome-idle.saved"
 
 # 当前显示的 PIN 弹窗 PID
 PIN_PID=""
@@ -19,11 +46,38 @@ CUR_PIN=""
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 
-# 亮屏
+# 亮屏 + 投屏期间长亮
+# 关键：xset -dpms 只关 X server 层；GNOME 自己的 idle-delay(默认600s)
+# 和 idle-dim 会照常熄屏/变暗，必须用 gsettings 临时禁用。
 wake() {
     $RUNAS xset dpms force on 2>/dev/null
     $RUNAS xset -dpms 2>/dev/null
     $RUNAS xset s off 2>/dev/null
+
+    # 首次调用保存原值
+    if [ ! -f "$SAVED_STATE" ]; then
+        old_delay=$($RUNAS gsettings get org.gnome.desktop.session idle-delay 2>/dev/null)
+        old_dim=$($RUNAS gsettings get org.gnome.settings-daemon.plugins.power idle-dim 2>/dev/null)
+        printf 'idle-delay=%s\nidle-dim=%s\n' "$old_delay" "$old_dim" > "$SAVED_STATE" 2>/dev/null
+        log "保存 GNOME 熄屏设置: $old_delay / $old_dim"
+    fi
+
+    # 禁用 GNOME 自动熄屏/变暗（投屏期间长亮）
+    $RUNAS gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null
+    $RUNAS gsettings set org.gnome.settings-daemon.plugins.power idle-dim false 2>/dev/null
+}
+
+# 恢复 GNOME 熄屏设置（断开时）
+restore_idle() {
+    if [ -f "$SAVED_STATE" ]; then
+        old_delay=$(grep '^idle-delay=' "$SAVED_STATE" | cut -d= -f2-)
+        old_dim=$(grep '^idle-dim=' "$SAVED_STATE" | cut -d= -f2-)
+        [ -n "$old_delay" ] && $RUNAS gsettings set org.gnome.desktop.session idle-delay "$old_delay" 2>/dev/null
+        [ -n "$old_dim" ] && $RUNAS gsettings set org.gnome.settings-daemon.plugins.power idle-dim "$old_dim" 2>/dev/null
+        rm -f "$SAVED_STATE"
+        log "恢复 GNOME 熄屏设置: $old_delay / $old_dim"
+    fi
+    $RUNAS xset +dpms 2>/dev/null
 }
 
 # 关闭 PIN 弹窗
@@ -96,14 +150,11 @@ tail -n0 -F "$LOG" 2>/dev/null | while IFS= read -r line; do
             close_pin
             # 保持常亮
             wake
-            # 连接已建立（RTP 流不受凭据影响），延迟清理本次自动生成的
-            # persistent group，避免下次连接时旧组干扰 WPS PIN 校验。
-            ( sleep 8; clear_p2p_group ) &
             ;;
         # 断开 → 关 PIN（如果有残留），恢复熄屏，清理旧组
         *"SINK disconnected"*)
             close_pin
-            $RUNAS xset +dpms 2>/dev/null
+            restore_idle
             log "投屏断开，恢复熄屏"
             clear_p2p_group
             ;;
